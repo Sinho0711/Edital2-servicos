@@ -1,0 +1,262 @@
+#include "DHT.h"
+#include <WiFi.h>
+#include <esp_now.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <WiFiClientSecure.h>
+
+// ===== Configurações dos Sensores =====
+#define DHTPIN 23
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE, 15);
+
+#define LDRPIN 34
+#define PIRPIN 25
+#define TRIGPIN 32
+#define ECHOPIN 35
+#define LED_VERDE 18
+#define LED_VERMELHO 19
+
+// SE O SENSOR DER VALORES ESTRANHOS, MUDE ESTAS MEDIDAS PARA O TAMANHO DO SEU RECIPIENTE
+const float DIST_MIN_100 = 4.0;  // Distância do sensor até a tinta quando está 100% CHEIO
+const float DIST_MAX_0 = 40.0;   // Distância do sensor até o fundo quando está 0% VAZIO
+
+const long intervalo = 2000;
+
+// ===== Configurações WiFi =====
+const char* WIFI_SSID = "Pedro's Galaxy M14 5G";
+const char* WIFI_PASS = "12345678";
+
+// ===== Configurações Supabase =====
+const String supabase_url = "https://ewtkdnmutcgjxcoccdfi.supabase.co/rest/v1/dados_sensores";
+const String supabase_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImV3dGtkbm11dGNnanhjb2NjZGZpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODAxMTc1MDEsImV4cCI6MjA5NTY5MzUwMX0.HWgFAd9zi2JzYu0Wptq_b8oF0dYvNMZLMaamqj32STM";
+
+// ===== ESPNOW =====
+uint8_t macSupervisao[] = {0x30, 0xED, 0xA0, 0xBB, 0x7A, 0xC4};
+
+typedef struct PacoteDados {
+  float temperatura;
+  float umidade;
+  int   luminosidade;
+  float nivelTanque;
+  bool  presenca;
+  bool  alarmeGeral;
+  uint32_t timestamp;
+} PacoteDados;
+
+typedef struct PacoteComando {
+  uint8_t sensorId;
+  uint8_t acao;
+} PacoteComando;
+
+PacoteDados pacote;
+
+// ===== Flags individuais =====
+volatile bool sensorTempAtivo     = true;
+volatile bool sensorUmidAtivo     = true;
+volatile bool sensorLuzAtivo      = true;
+volatile bool sensorPresencaAtivo = true;
+volatile bool sensorNivelAtivo    = true;
+
+// ===== Callbacks ESPNOW =====
+void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
+  if (status != ESP_NOW_SEND_SUCCESS) {
+    Serial.println("[ESPNOW] Falha no envio");
+  }
+}
+
+void onDataReceived(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len != sizeof(PacoteComando)) return;
+  PacoteComando cmd;
+  memcpy(&cmd, data, sizeof(cmd));
+
+  bool ligar = (cmd.acao == 1);
+  const char* acaoStr = ligar ? "LIGAR" : "DESLIGAR";
+
+  switch (cmd.sensorId) {
+    case 0:
+      sensorTempAtivo = sensorUmidAtivo = sensorLuzAtivo = sensorPresencaAtivo = sensorNivelAtivo = ligar;
+      break;
+    case 1: sensorTempAtivo = ligar; break;
+    case 2: sensorUmidAtivo = ligar; break;
+    case 3: sensorLuzAtivo = ligar; break;
+    case 4: sensorPresencaAtivo = ligar; break;
+    case 5: sensorNivelAtivo = ligar; break;
+  }
+  Serial.printf(">> COMANDO RX: %s SENSOR ID %d\n", acaoStr, cmd.sensorId);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== ESP32 CHAO DE FABRICA ===");
+
+  dht.begin();
+  pinMode(LDRPIN, INPUT);
+  pinMode(PIRPIN, INPUT_PULLDOWN); 
+  pinMode(TRIGPIN, OUTPUT);
+  pinMode(ECHOPIN, INPUT);
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_VERMELHO, OUTPUT);
+  
+  digitalWrite(LED_VERDE, HIGH);
+  digitalWrite(LED_VERMELHO, LOW);
+
+  WiFi.mode(WIFI_STA);
+  Serial.print("Conectando WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  int t = 0;
+  while (WiFi.status() != WL_CONNECTED && t < 20) { delay(500); Serial.print("."); t++; }
+  Serial.println();
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ESPNOW] Falha ao iniciar");
+    return;
+  }
+  esp_now_register_send_cb(onDataSent);
+  esp_now_register_recv_cb(onDataReceived);
+
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, macSupervisao, 6);
+  peerInfo.channel = WiFi.channel();
+  peerInfo.encrypt = false;
+  esp_now_add_peer(&peerInfo);
+
+  Serial.println("Sistema pronto.");
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) WiFi.reconnect();
+
+  const float GAMMA = 0.7;
+  const float RL10 = 50;
+  
+  // ===== 1. Leituras e Padronização (Garante Dados Idênticos) =====
+  float umidade = sensorUmidAtivo ? dht.readHumidity() : NAN;
+  float temperatura = sensorTempAtivo ? dht.readTemperature() : NAN;
+  
+  // Força o arredondamento para 1 casa decimal na memória (Ex: 24.199 -> 24.2)
+  if (!isnan(umidade)) umidade = round(umidade * 10.0) / 10.0;
+  if (!isnan(temperatura)) temperatura = round(temperatura * 10.0) / 10.0;
+  
+  int analogValue = analogRead(LDRPIN);
+  float voltage = analogValue / 4095. * 5;
+  float resistance = 2000 * voltage / (1 - voltage / 5);
+  // Transformando a luminosidade estritamente em Número Inteiro
+  int luminosidadeInt = round(pow(RL10 * 1e3 * pow(10, GAMMA) / resistance, (1 / GAMMA)));
+  
+  int movimento = sensorPresencaAtivo ? digitalRead(PIRPIN) : 0;
+
+  // ===== Lógica do Ultrassônico Corrigida =====
+  float porcentagemNivel = -1; 
+  float distanciaReal = -1; // Usado apenas para debug no monitor
+
+  if (sensorNivelAtivo) {
+    digitalWrite(TRIGPIN, LOW); delayMicroseconds(2);
+    digitalWrite(TRIGPIN, HIGH); delayMicroseconds(10);
+    digitalWrite(TRIGPIN, LOW);
+    
+    long duracao = pulseIn(ECHOPIN, HIGH, 30000);
+    
+    if (duracao > 0) {
+      distanciaReal = duracao * 0.034 / 2;
+      
+      // Criamos uma distância de cálculo para travar os limites (0 a 100%)
+      float distCalc = distanciaReal;
+      if (distCalc < DIST_MIN_100) distCalc = DIST_MIN_100; // Se medir < 4cm, crava em 4cm (100%)
+      if (distCalc > DIST_MAX_0) distCalc = DIST_MAX_0;     // Se medir > 40cm, crava em 40cm (0%)
+
+      float calcNivel = ((DIST_MAX_0 - distCalc) / (DIST_MAX_0 - DIST_MIN_100)) * 100.0;
+      
+      // Arredonda para 1 casa decimal exata (Ex: 48.2) para o banco, Grafana e Serial
+      porcentagemNivel = round(calcNivel * 10.0) / 10.0; 
+    }
+  }
+
+  // ===== 2. Lógica de Alertas =====
+  bool alertaUltrassonico = sensorNivelAtivo    && (porcentagemNivel >= 0 && porcentagemNivel < 20.0);
+  bool alertaMovimento    = sensorPresencaAtivo && (movimento == HIGH);
+  bool alertaEscuridao    = sensorLuzAtivo      && (luminosidadeInt <= 400); // Simplificado
+  bool alertaTemperatura  = sensorTempAtivo     && !isnan(temperatura) && (temperatura > 35.0);
+  
+  bool alarmeGeral = alertaUltrassonico || alertaMovimento || alertaEscuridao || alertaTemperatura;
+
+  if (alarmeGeral) {
+    digitalWrite(LED_VERDE, LOW);
+    digitalWrite(LED_VERMELHO, HIGH);
+  } else {
+    digitalWrite(LED_VERDE, HIGH);
+    digitalWrite(LED_VERMELHO, LOW);
+  }
+
+  // ===== 3. Envio ESPNOW =====
+  pacote.temperatura  = isnan(temperatura) ? -99.0 : temperatura;
+  pacote.umidade      = isnan(umidade)     ? -99.0 : umidade;
+  pacote.luminosidade = luminosidadeInt; // Agora os tipos batem perfeitamente
+  pacote.nivelTanque  = porcentagemNivel;
+  pacote.presenca     = (movimento == HIGH);
+  pacote.alarmeGeral  = alarmeGeral;
+  pacote.timestamp    = millis();
+
+  esp_now_send(macSupervisao, (uint8_t*)&pacote, sizeof(pacote));
+
+  // ===== 4. Envio HTTP POST (Supabase) =====
+  if (WiFi.status() == WL_CONNECTED) {
+    JsonDocument doc;
+    
+    if (porcentagemNivel >= 0) doc["nivel_tinta"] = porcentagemNivel; 
+    if (!isnan(temperatura)) doc["temperatura"] = temperatura;
+    if (!isnan(umidade)) doc["umidade"] = umidade;
+    doc["luminosidade"] = luminosidadeInt; // Indo como Int limpo
+    doc["presenca"] = (movimento == HIGH); 
+    
+    String json_payload;
+    serializeJson(doc, json_payload);
+
+    WiFiClientSecure client;
+    client.setInsecure(); 
+
+    HTTPClient http;
+    http.begin(client, supabase_url); 
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("apikey", supabase_key);
+    http.addHeader("Authorization", "Bearer " + supabase_key);
+    http.addHeader("Prefer", "return=minimal");
+
+    int httpResponseCode = http.POST(json_payload);
+    http.end();
+  }
+
+  // ===== 5. Log no Monitor Serial =====
+  // Agora o que aparece aqui é exatamente o que vai pro Grafana!
+  Serial.print("Temp: ");
+  if (!sensorTempAtivo) Serial.print("[OFF] ");
+  else if (!isnan(temperatura)) { Serial.print(temperatura, 1); Serial.print("C "); }
+
+  Serial.print("| Umid: ");
+  if (!sensorUmidAtivo) Serial.print("[OFF] ");
+  else if (!isnan(umidade)) { Serial.print(umidade, 1); Serial.print("% "); }
+
+  Serial.print("| Luz: ");
+  if (!sensorLuzAtivo) Serial.print("[OFF] ");
+  else { Serial.print(luminosidadeInt); Serial.print(" "); }
+
+  Serial.print("| Nivel: ");
+  if (!sensorNivelAtivo) Serial.print("[OFF] ");
+  else if (porcentagemNivel >= 0) { 
+    Serial.print(porcentagemNivel, 1); 
+    Serial.print("% "); 
+    // DEBUG DE DISTÂNCIA: Veja isso para ajustar seu recipiente!
+    Serial.print("(Lendo: "); Serial.print(distanciaReal, 1); Serial.print("cm) "); 
+  }
+
+  Serial.print("| Mov: ");
+  if (!sensorPresencaAtivo) Serial.print("[OFF] ");
+  else Serial.print(movimento == HIGH ? "Detectado " : "Limpo ");
+
+  Serial.print("| ");
+  Serial.println(alarmeGeral ? "[ALERTA]" : "[NORMAL]");
+  Serial.println("--------------------------------------------------");
+
+  delay(intervalo);
+}

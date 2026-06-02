@@ -1,22 +1,3 @@
-/* ============================================================================
- * ETAPA 02 - ESP32-S3 SUPERVISAO / MONITORAMENTO
- * Placa: ESP32-S3 DevKit (precisa PSRAM habilitada)
- *
- * FUNCOES:
- *  - Receber pacotes ESPNOW do chao de fabrica
- *  - Exibir 5 telas alternadamente a cada 2s no modulo de matrizes (4x 8x8)
- *  - LEDs de status (verde=recebendo / vermelho=timeout 5s)
- *  - Capturar audio do INMP441 via I2S (com botao toggle)
- *  - Enviar audio ao Google Speech-to-Text via HTTPS
- *  - Decodificar comandos e enviar via ESPNOW ao chao de fabrica
- *
- * ARQUIVOS DESTE PROJETO (todos na mesma pasta, abrir em abas no Arduino IDE):
- *   - 02_supervisao.ino    (este arquivo - principal)
- *   - matrizes.ino         (atualizacao das matrizes MAX7219)
- *   - audio.ino            (captura I2S INMP441)
- *   - google_speech.ino    (POST HTTPS para Speech-to-Text)
- *   - comandos.ino         (interpretacao dos comandos de voz)
- * ============================================================================ */
 
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -143,7 +124,7 @@ void setup() {
   // Brilho 1 (escala 0-15) - permite alimentacao pelo pino 5V do proprio S3.
   // Consumo total das 4 matrizes nesse brilho: ~200mA (cabe no USB do PC).
   // Se quiser mais brilho e tiver fonte externa, pode subir ate 5-7.
-  display.setIntensity(1);
+  display.setIntensity(0);
   display.displayClear();
   display.setTextAlignment(PA_CENTER);
   display.print("BOOT");
@@ -248,9 +229,15 @@ void loop() {
   }
 
   // ===== Atualiza matriz a cada 2s (EDITAL) =====
-  if (!gravando && agora - ultimaTroca >= 2000) {
+ 
+  if (!gravando && agora - ultimaTroca >= 8000) {
     ultimaTroca = agora;
     atualizarMatriz(comOK);
+  }
+
+  // ===== Anima o scroll da matriz =====
+  if (!gravando) {
+    display.displayAnimate();
   }
 
   delay(5);

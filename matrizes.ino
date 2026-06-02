@@ -1,23 +1,20 @@
 /* ============================================================================
  * matrizes.ino - Atualizacao do modulo MAX7219 (4 displays 8x8)
  * Pertence ao projeto 02_supervisao.ino
+ *
+ * Modo: scroll lateral (texto entra pela direita, sai pela esquerda)
+ * Luminosidade: sempre exibida com no minimo 3 digitos (zero-padded)
  * ============================================================================ */
 
-// Exibicao ciclica conforme EDITAL: 5 telas, 2s cada
-//   Tela 1: NVL 75%
-//   Tela 2: TMP 24C
-//   Tela 3: UMD 55%
-//   Tela 4: LUX 680
-//   Tela 5: PRS ON/OFF
-
 void atualizarMatriz(bool comOK) {
-  char buffer[20];
-  display.displayClear();
-
+  static char buffer[20];   // static porque o ponteiro precisa sobreviver entre chamadas
+  
   // Sem comunicacao -> tela de alerta (EDITAL)
   if (!comOK) {
-    display.print("SEM DADOS");
+    strncpy(buffer, "SEM DADOS", sizeof(buffer));
     Serial.println("Tela -> SEM DADOS (timeout)");
+    display.displayClear();
+    display.displayText(buffer, PA_CENTER, 150, 0, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
     return;
   }
 
@@ -47,11 +44,11 @@ void atualizarMatriz(bool comOK) {
       Serial.println("Tela -> UMD");
       break;
 
-    case 3: // LUMINOSIDADE
+    case 3: // LUMINOSIDADE (sempre 3 digitos, zero-padded)
       if (ultimoPacote.luminosidade < 0)
         snprintf(buffer, sizeof(buffer), "LUX OFF");
       else
-        snprintf(buffer, sizeof(buffer), "LUX %d", ultimoPacote.luminosidade);
+        snprintf(buffer, sizeof(buffer), "LUX %03d", ultimoPacote.luminosidade);
       Serial.println("Tela -> LUX");
       break;
 
@@ -61,6 +58,9 @@ void atualizarMatriz(bool comOK) {
       break;
   }
 
-  display.print(buffer);
+  // Reseta a animacao com o novo texto rolando
+  display.displayClear();
+  display.displayText(buffer, PA_CENTER, 150, 0, PA_SCROLL_LEFT, PA_SCROLL_LEFT);
+  
   telaAtual = (telaAtual + 1) % 5;
 }
